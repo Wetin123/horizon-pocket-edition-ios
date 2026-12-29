@@ -1,0 +1,22 @@
+name: assemble-ambientsounds
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Join the source parts
+        run: |
+          set -euo pipefail
+          mkdir -p catalog-local/ambientsounds/src
+          cat native-mods/ambientsounds_src/part1.txt native-mods/ambientsounds_src/part2.txt native-mods/ambientsounds_src/part3.txt native-mods/ambientsounds_src/part4.txt > catalog-local/ambientsounds/src/lib.rs
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add catalog-local/ambientsounds/src/lib.rs
+          git commit -m "Add the AmbientSounds port source"
+          git push

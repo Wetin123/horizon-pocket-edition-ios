@@ -1,0 +1,13 @@
+id = "ambientsounds"
+name = "AmbientSounds"
+version = "6.4.1"
+description = """The full AmbientSounds 6.4.1 (CreativeMD/AmbientSounds, Fabric/NeoForge) ported to Horizon PE: all 33 regions, 11 dimensions, 12 sound categories, 2 sound collections and their sounds, played as ambient beds from the original data (regions, conditions, volumes, fades, pitches, pause and length ranges). The original mod's .ogg takes are added to the package at build time from the upstream repository (branch 26.x)."""
+authors = ["CreativeMD", "AriaFreeze", "AdLf0208"]
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+[native]
+game = "26.3"
+horizon = "0b14f8acfd97fa2c750e42795249dcc981178ca4"
+mixins = "e59da9094f0c2fdda6c627fe9eff22dec6a906f0"

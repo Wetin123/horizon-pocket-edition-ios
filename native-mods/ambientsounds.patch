@@ -1,0 +1,141 @@
+diff --git a/crates/horizon-mod-vocab/src/client/types.rs b/crates/horizon-mod-vocab/src/client/types.rs
+index 80cf3cb..aff48c0 100644
+--- a/crates/horizon-mod-vocab/src/client/types.rs
++++ b/crates/horizon-mod-vocab/src/client/types.rs
+@@ -622,6 +622,14 @@ impl SoundPlay {
+             ..self
+         }
+     }
++    /// The same sound relative to the listener (a non-positional sound: no distance fade;
++    /// `position` is then the offset from the listener).
++    pub fn relative(self) -> Self {
++        Self {
++            relative: true,
++            ..self
++        }
++    }
+ }
+ 
+ /// A sound a client mod started with `play_local_sound`, to follow and control: `state`, `stop`
+diff --git a/tools/ios_native_sdk.py b/tools/ios_native_sdk.py
+index 17db096..a5612f7 100644
+--- a/tools/ios_native_sdk.py
++++ b/tools/ios_native_sdk.py
+@@ -64,11 +64,13 @@ import time
+ import tomllib
+ import urllib.error
+ import urllib.request
++import tarfile
+ import zipfile
+ from pathlib import Path
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+ MODS_DIR = "native-mods-build"
++LOCAL_DIR = "catalog-local"
+ GAME = ROOT / "crates" / "horizon-ios-game"
+ BUILT = GAME / "src" / "built_mods.rs"
+ API = "horizon-mod-api"
+@@ -80,7 +82,7 @@ ID_RULE = re.compile(r"[a-z0-9_]{1,64}")
+ VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]{0,31}")
+ SIDES = {"both": "Both", "client": "Client", "server": "Server"}
+ # The most a package may hold unpacked: a mod is source and a few pictures.
+-MOST_BYTES = 64 << 20
++MOST_BYTES = 256 << 20
+ MARK = "# The catalog mods this build has (tools/ios_native_sdk.py):"
+ 
+ 
+@@ -948,6 +950,83 @@ def pick_index(copy: Path, out: Path, *, get=http_get, live: str = LIVE_INDEX) -
+             "which lists one version of each mod, so no older version is tried")
+ 
+ 
++def upstream_files() -> tuple[dict[str, bytes], dict[str, bytes]]:
++    """The .ogg takes and the `basic/` data of CreativeMD/AmbientSounds (branch 26.x, LGPL-3.0-only),
++    from its repository."""
++    url = "https://codeload.github.com/CreativeMD/AmbientSounds/tar.gz/refs/heads/26.x"
++    last = None
++    data = None
++    for _ in range(3):
++        try:
++            request = urllib.request.Request(url, headers={"User-Agent": "horizon-ios-build"})
++            with urllib.request.urlopen(request, timeout=180) as response:
++                data = response.read()
++            break
++        except Exception as error:
++            last = error
++            time.sleep(3)
++    if data is None:
++        raise Refused(f"the AmbientSounds sounds could not be fetched: {last}")
++    sounds = {}
++    basic = {}
++    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
++        for member in tar.getmembers():
++            if not member.isfile():
++                continue
++            if member.name.endswith("/LICENSE") and member.name.count("/") == 1:
++                handle = tar.extractfile(member)
++                if handle is not None:
++                    sounds["LICENSE"] = handle.read()
++                continue
++            mark = "/assets/ambientsounds/"
++            if mark not in member.name:
++                continue
++            tail = member.name.split(mark, 1)[1]
++            if tail.startswith("/") or ".." in tail:
++                continue
++            handle = tar.extractfile(member)
++            if handle is None:
++                continue
++            if tail.startswith("sounds/") and tail.endswith(".ogg"):
++                sounds["assets/ambientsounds/" + tail] = handle.read()
++            elif tail == "sounds.json":
++                sounds["assets/ambientsounds/sounds.json"] = handle.read()
++            elif tail.startswith("basic/") and tail.endswith(".json"):
++                basic[tail[len("basic/"):]] = handle.read()
++    if len(sounds) < 110 or not basic:
++        raise Refused(f"the AmbientSounds archive had only {len(sounds)} sounds and {len(basic)} data files")
++    return sounds, basic
++
++
++def local_files(mod_id: str, version: str) -> dict[str, bytes] | None:
++    """A mod kept in this repository (catalog-local/<id>/), with its assets the build adds."""
++    folder = ROOT / LOCAL_DIR / mod_id
++    if not folder.is_dir():
++        return None
++    files = {}
++    for path in sorted(folder.rglob("*")):
++        rel = path.relative_to(folder).as_posix()
++        if path.is_file() and not rel.startswith("tools/"):
++            files[rel] = path.read_bytes()
++    manifest = tomllib.loads(files["horizon-mod.toml"].decode("utf-8"))
++    if manifest.get("version") != version:
++        raise Refused(f"{mod_id} {version}: the local package says it is version {manifest.get('version')}")
++    if mod_id == "ambientsounds":
++        sounds, basic = upstream_files()
++        with tempfile.TemporaryDirectory() as tmp:
++            data_dir = Path(tmp) / "basic"
++            for name, data in basic.items():
++                target = data_dir / name
++                target.parent.mkdir(parents=True, exist_ok=True)
++                target.write_bytes(data)
++            generated = Path(tmp) / "data.rs"
++            subprocess.run([sys.executable, str(folder / "tools" / "gen_data.py"), str(data_dir), str(generated)],
++                           check=True)
++            files["src/data.rs"] = generated.read_bytes()
++        files.update(sounds)
++    return files
++
++
+ def add(index: Path, out: Path, wanted: list[str]) -> None:
+     asked = []
+     for item in wanted:
+@@ -967,7 +1046,9 @@ def add(index: Path, out: Path, wanted: list[str]) -> None:
+     plans = []
+     for mod_id, version in sorted(asked):
+         try:
+-            files = members(fetch(find(index, mod_id, version)))
++            files = local_files(mod_id, version)
++            if files is None:
++                files = members(fetch(find(index, mod_id, version)))
+             p = plan(files)
+             if (p["id"], p["version"]) != (mod_id, version):
+                 raise Refused(f"{mod_id} {version}: the package says it is {p['id']} {p['version']}")
