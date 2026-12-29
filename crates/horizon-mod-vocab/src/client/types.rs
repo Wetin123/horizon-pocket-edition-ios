@@ -622,6 +622,14 @@ impl SoundPlay {
             ..self
         }
     }
+    /// The same sound relative to the listener (a non-positional sound: no distance fade;
+    /// `position` is then the offset from the listener).
+    pub fn relative(self) -> Self {
+        Self {
+            relative: true,
+            ..self
+        }
+    }
 }
 
 /// A sound a client mod started with `play_local_sound`, to follow and control: `state`, `stop`
