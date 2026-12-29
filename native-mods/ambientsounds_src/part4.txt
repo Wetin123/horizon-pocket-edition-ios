@@ -1,0 +1,39 @@
+// ---------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Mod;
+
+#[mod_api::horizon_mod]
+impl Hooks for Mod {
+    fn register(&self, registrar: &mut dyn Registrar, _context: &RegistrationContext) {
+        let _ = registrar.register_setting(
+            SettingSpec::toggle("engine", "ambientsounds.setting.engine", true)
+                .tooltip("ambientsounds.setting.engine.tooltip"),
+        );
+        let _ = registrar.register_setting(
+            SettingSpec::range(
+                "volume",
+                "ambientsounds.setting.volume",
+                0.0,
+                1.0,
+                0.01,
+                1.0,
+            )
+            .tooltip("ambientsounds.setting.volume.tooltip"),
+        );
+    }
+
+    fn music_layers(&self, host: &dyn ClientHost, _event: &mut MusicLayersEvent<'_>) {
+        tick(host);
+    }
+
+    fn client_level_load(&self, host: &mut dyn ClientHost, _event: &mut ClientLevelLoadEvent<'_>) {
+        if let Ok(mut engine) = ENGINE.lock() {
+            engine.stop_all(host);
+            engine.timer = 0;
+            engine.env.dimension = usize::MAX;
+        }
+    }
+}
