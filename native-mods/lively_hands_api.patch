@@ -1,0 +1,196 @@
+diff --git a/crates/horizon-client/src/game/interface/frame_geometry.rs b/crates/horizon-client/src/game/interface/frame_geometry.rs
+index 6e01b12..bbc29ac 100644
+--- a/crates/horizon-client/src/game/interface/frame_geometry.rs
++++ b/crates/horizon-client/src/game/interface/frame_geometry.rs
+@@ -181,6 +181,20 @@ impl Game<'_> {
+         };
+         horizon_client::mobs::render_model(arm, m, &pose, [r.u0, r.v0, r.u1, r.v1], light, 0, out);
+     }
++    /// The local player's first-person arm skin: the atlas sprite `first_person_arm` textures the
++    /// arm with (the player's own skin, else the wide Steve default) and whether its model is
++    /// slim. None with no window or no player model.
++    pub(in crate::game) fn local_player_arm_skin(&self) -> Option<(&str, bool)> {
++        self.native_window().then_some(())?;
++        let model = self.player_model.as_ref()?;
++        let sprites = &self.gui.atlas.sprites;
++        let (sprite, _) = model
++            .skin
++            .as_deref()
++            .and_then(|skin| sprites.get_key_value(skin))
++            .or_else(|| sprites.get_key_value("entity/player/wide/steve"))?;
++        Some((sprite.as_str(), model.slim))
++    }
+     /// FirstPersonHandsAndItemsRenderer: the right arm or the held items of
+     /// both hands in view space, converted to camera-relative world space,
+     /// and where the arm and each item start, with the `currentRenderedItemId`
+diff --git a/crates/horizon-client/src/game/items/item_use.rs b/crates/horizon-client/src/game/items/item_use.rs
+index 9b30c7f..56a5f60 100644
+--- a/crates/horizon-client/src/game/items/item_use.rs
++++ b/crates/horizon-client/src/game/items/item_use.rs
+@@ -47,7 +47,7 @@ pub(super) fn interact_vibrations(stack: &ItemStack, default: Option<bool>) -> b
+ 
+ impl Game<'_> {
+     /// Resolve an item's animation once for the caller's rendering decision.
+-    pub(super) fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation {
++    pub(in crate::game) fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation {
+         self.item_use_state(stack).animation()
+     }
+ 
+diff --git a/crates/horizon-client/src/game/modding/native_client_session.rs b/crates/horizon-client/src/game/modding/native_client_session.rs
+index 4c6898c..35b94fe 100644
+--- a/crates/horizon-client/src/game/modding/native_client_session.rs
++++ b/crates/horizon-client/src/game/modding/native_client_session.rs
+@@ -68,6 +68,58 @@ impl Game<'_> {
+         ))
+     }
+ 
++    /// The stack in the local player's hand `hand` (`getItemInHand`): the selected hotbar slot
++    /// or the off hand. None for an empty hand or outside a logged-in client world.
++    pub(in crate::game) fn local_held_stack(&self, hand: mod_api::Hand) -> Option<horizon_client::items::ItemStack> {
++        self.native_session()?;
++        let slot = match hand {
++            mod_api::Hand::Main => self.selected,
++            mod_api::Hand::Off => super::shield::OFFHAND_SLOT,
++        };
++        let stack = self.stack_in(slot)?;
++        (stack.count > 0 && &*stack.item != "minecraft:air").then(|| stack.clone())
++    }
++
++    /// The stack in the local player's hand that is being used (`getUseItem`), including the off
++    /// hand. None when no item is in use or outside a logged-in client world.
++    pub(in crate::game) fn local_item_in_use(&self) -> Option<horizon_client::items::ItemStack> {
++        let using = self.local_item_use()?;
++        self.local_held_stack(using.hand)
++    }
++
++    /// Whether the local player stands on a block (`Entity.onGround`); false without one.
++    pub(in crate::game) fn local_is_on_ground(&self) -> bool {
++        self.local_player()
++            .and_then(|player| self.entity_on_ground(player.entity()))
++            .unwrap_or(false)
++    }
++
++    /// Whether the local player is in the swimming pose; false without one.
++    pub(in crate::game) fn local_is_swimming(&self) -> bool {
++        self.local_player()
++            .is_some_and(|player| self.entity_pose(player.entity()) == Some("swimming"))
++    }
++
++    /// Whether the local player is gliding with an elytra; false without one.
++    pub(in crate::game) fn local_is_fall_flying(&self) -> bool {
++        self.local_player()
++            .is_some_and(|player| self.entity_pose(player.entity()) == Some("fall_flying"))
++    }
++
++    /// Whether the local player flies in creative (`Player.getAbilities().flying`); false without
++    /// one.
++    pub(in crate::game) fn local_is_flying(&self) -> bool {
++        self.local_player()
++            .and_then(|player| self.player_abilities(player))
++            .is_some_and(|abilities| abilities.flying)
++    }
++
++    /// The hotbar slot the local player holds, 0 to 8; none outside a logged-in client world.
++    pub(in crate::game) fn local_selected_slot(&self) -> Option<u8> {
++        let player = self.local_player()?;
++        u8::try_from(self.player_selected_slot(player)?).ok()
++    }
++
+     /// `setYRot` / `setXRot` of the local player by a client mod: yaw as given, pitch `% 360`
+     /// clamped to -90..90, the previous angles moved by as much (`Entity.turn`). Sends nothing:
+     /// the tick's player sync (`remote_send_state`) carries the look.
+diff --git a/crates/horizon-mod-vocab/src/host/client_view.rs b/crates/horizon-mod-vocab/src/host/client_view.rs
+index f8497d0..0cf20a2 100644
+--- a/crates/horizon-mod-vocab/src/host/client_view.rs
++++ b/crates/horizon-mod-vocab/src/host/client_view.rs
+@@ -130,4 +130,48 @@ pub trait ClientViewClientHost {
+     /// not change server reach checks or attack cooldowns. None clears an entity override.
+     #[access(WorldOnly)]
+     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
++    /// Side: client.
++    /// The stack in the local player's hand `hand` (`getItemInHand`): the main hand's selected
++    /// slot or the off hand. None for an empty hand or outside a logged-in client world.
++    #[access(ClientSetup)]
++    fn local_held_stack(&self, hand: Hand) -> Option<ItemStack>;
++    /// Side: client.
++    /// The stack in the local player's hand that is being used (`getUseItem`), including the
++    /// off hand. None when no item is in use or outside a logged-in client world.
++    #[access(ClientSetup)]
++    fn local_item_in_use(&self) -> Option<ItemStack>;
++    /// Side: client.
++    /// Whether the local player stands on a block (`Entity.onGround`); false without one.
++    #[access(ClientSetup)]
++    fn local_is_on_ground(&self) -> bool;
++    /// Side: client.
++    /// Whether the local player is in the swimming pose (`Player.isVisuallySwimming`); false
++    /// without one.
++    #[access(ClientSetup)]
++    fn local_is_swimming(&self) -> bool;
++    /// Side: client.
++    /// Whether the local player is gliding with an elytra (`LivingEntity.isFallFlying`); false
++    /// without one.
++    #[access(ClientSetup)]
++    fn local_is_fall_flying(&self) -> bool;
++    /// Side: client.
++    /// Whether the local player flies in creative (`Player.getAbilities().flying`); false without
++    /// one.
++    #[access(ClientSetup)]
++    fn local_is_flying(&self) -> bool;
++    /// Side: client.
++    /// The hotbar slot the local player holds (`Inventory.getSelectedSlot`), 0 to 8; none outside
++    /// a logged-in client world.
++    #[access(ClientSetup)]
++    fn local_selected_slot(&self) -> Option<u8>;
++    /// Side: client.
++    /// `Item.getUseAnimation` of `stack` as the game's item definitions and the stack's
++    /// components give it.
++    #[access(ClientSetup)]
++    fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation;
++    /// Side: client.
++    /// The local player's first-person arm skin: its atlas sprite name and whether its model is
++    /// slim. None with no window or no player.
++    #[access(ClientSetup)]
++    fn local_player_arm_skin(&self) -> Option<(&str, bool)>;
+ }
+diff --git a/crates/horizon-mod-vocab/src/item/item_stack.rs b/crates/horizon-mod-vocab/src/item/item_stack.rs
+index 3d09f29..59dfbaa 100644
+--- a/crates/horizon-mod-vocab/src/item/item_stack.rs
++++ b/crates/horizon-mod-vocab/src/item/item_stack.rs
+@@ -331,6 +331,37 @@ impl ItemStack {
+     pub fn components(&self) -> Option<&Components> {
+         self.components.as_deref()
+     }
++    /// The stack's own `minecraft:enchantments` entries, in id order: `(id, level)` with the
++    /// valid positive levels of the stack's component patch. Prototype defaults are not included.
++    pub fn enchantments(&self) -> Vec<(String, u32)> {
++        let Some(patch) = self.components() else {
++            return Vec::new();
++        };
++        let Some(Tag::Compound(root)) = patch.as_nbt().get(&JavaString::from("minecraft:enchantments")) else {
++            return Vec::new();
++        };
++        let Some(Tag::Compound(levels)) = root.get(&JavaString::from("levels")) else {
++            return Vec::new();
++        };
++        let mut out: Vec<(String, u32)> = levels
++            .iter()
++            .filter_map(|(id, value)| {
++                let level = match value {
++                    Tag::Byte(v) if *v > 0 => u32::try_from(*v).ok()?,
++                    Tag::Short(v) if *v > 0 => u32::try_from(*v).ok()?,
++                    Tag::Int(v) if *v > 0 => u32::try_from(*v).ok()?,
++                    _ => return None,
++                };
++                Some((id.to_string_lossy(), level))
++            })
++            .collect();
++        out.sort_by(|a, b| a.0.cmp(&b.0));
++        out
++    }
++    /// `Item.getUseAnimation` of `stack` as the game's item definitions give it.
++    pub fn use_animation(&self, host: &dyn crate::ClientHost) -> crate::UseAnimation {
++        host.item_use_animation(self)
++    }
+     /// `ItemStack.applyComponents`: merge a patch without discarding other overrides.
+     /// Incoming values replace removals and incoming removals replace values. If both
+     /// are supplied for one component, removal wins (conflicting damage is refused).
