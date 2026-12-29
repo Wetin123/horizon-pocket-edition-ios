@@ -130,4 +130,48 @@ pub trait ClientViewClientHost {
     /// not change server reach checks or attack cooldowns. None clears an entity override.
     #[access(WorldOnly)]
     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
+    /// Side: client.
+    /// The stack in the local player's hand `hand` (`getItemInHand`): the main hand's selected
+    /// slot or the off hand. None for an empty hand or outside a logged-in client world.
+    #[access(ClientSetup)]
+    fn local_held_stack(&self, hand: Hand) -> Option<ItemStack>;
+    /// Side: client.
+    /// The stack in the local player's hand that is being used (`getUseItem`), including the
+    /// off hand. None when no item is in use or outside a logged-in client world.
+    #[access(ClientSetup)]
+    fn local_item_in_use(&self) -> Option<ItemStack>;
+    /// Side: client.
+    /// Whether the local player stands on a block (`Entity.onGround`); false without one.
+    #[access(ClientSetup)]
+    fn local_is_on_ground(&self) -> bool;
+    /// Side: client.
+    /// Whether the local player is in the swimming pose (`Player.isVisuallySwimming`); false
+    /// without one.
+    #[access(ClientSetup)]
+    fn local_is_swimming(&self) -> bool;
+    /// Side: client.
+    /// Whether the local player is gliding with an elytra (`LivingEntity.isFallFlying`); false
+    /// without one.
+    #[access(ClientSetup)]
+    fn local_is_fall_flying(&self) -> bool;
+    /// Side: client.
+    /// Whether the local player flies in creative (`Player.getAbilities().flying`); false without
+    /// one.
+    #[access(ClientSetup)]
+    fn local_is_flying(&self) -> bool;
+    /// Side: client.
+    /// The hotbar slot the local player holds (`Inventory.getSelectedSlot`), 0 to 8; none outside
+    /// a logged-in client world.
+    #[access(ClientSetup)]
+    fn local_selected_slot(&self) -> Option<u8>;
+    /// Side: client.
+    /// `Item.getUseAnimation` of `stack` as the game's item definitions and the stack's
+    /// components give it.
+    #[access(ClientSetup)]
+    fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation;
+    /// Side: client.
+    /// The local player's first-person arm skin: its atlas sprite name and whether its model is
+    /// slim. None with no window or no player.
+    #[access(ClientSetup)]
+    fn local_player_arm_skin(&self) -> Option<(&str, bool)>;
 }

@@ -68,6 +68,58 @@ impl Game<'_> {
         ))
     }
 
+    /// The stack in the local player's hand `hand` (`getItemInHand`): the selected hotbar slot
+    /// or the off hand. None for an empty hand or outside a logged-in client world.
+    pub(in crate::game) fn local_held_stack(&self, hand: mod_api::Hand) -> Option<horizon_client::items::ItemStack> {
+        self.native_session()?;
+        let slot = match hand {
+            mod_api::Hand::Main => self.selected,
+            mod_api::Hand::Off => super::shield::OFFHAND_SLOT,
+        };
+        let stack = self.stack_in(slot)?;
+        (stack.count > 0 && &*stack.item != "minecraft:air").then(|| stack.clone())
+    }
+
+    /// The stack in the local player's hand that is being used (`getUseItem`), including the off
+    /// hand. None when no item is in use or outside a logged-in client world.
+    pub(in crate::game) fn local_item_in_use(&self) -> Option<horizon_client::items::ItemStack> {
+        let using = self.local_item_use()?;
+        self.local_held_stack(using.hand)
+    }
+
+    /// Whether the local player stands on a block (`Entity.onGround`); false without one.
+    pub(in crate::game) fn local_is_on_ground(&self) -> bool {
+        self.local_player()
+            .and_then(|player| self.entity_on_ground(player.entity()))
+            .unwrap_or(false)
+    }
+
+    /// Whether the local player is in the swimming pose; false without one.
+    pub(in crate::game) fn local_is_swimming(&self) -> bool {
+        self.local_player()
+            .is_some_and(|player| self.entity_pose(player.entity()) == Some("swimming"))
+    }
+
+    /// Whether the local player is gliding with an elytra; false without one.
+    pub(in crate::game) fn local_is_fall_flying(&self) -> bool {
+        self.local_player()
+            .is_some_and(|player| self.entity_pose(player.entity()) == Some("fall_flying"))
+    }
+
+    /// Whether the local player flies in creative (`Player.getAbilities().flying`); false without
+    /// one.
+    pub(in crate::game) fn local_is_flying(&self) -> bool {
+        self.local_player()
+            .and_then(|player| self.player_abilities(player))
+            .is_some_and(|abilities| abilities.flying)
+    }
+
+    /// The hotbar slot the local player holds, 0 to 8; none outside a logged-in client world.
+    pub(in crate::game) fn local_selected_slot(&self) -> Option<u8> {
+        let player = self.local_player()?;
+        u8::try_from(self.player_selected_slot(player)?).ok()
+    }
+
     /// `setYRot` / `setXRot` of the local player by a client mod: yaw as given, pitch `% 360`
     /// clamped to -90..90, the previous angles moved by as much (`Entity.turn`). Sends nothing:
     /// the tick's player sync (`remote_send_state`) carries the look.

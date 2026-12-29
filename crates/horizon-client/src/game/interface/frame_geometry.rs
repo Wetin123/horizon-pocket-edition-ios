@@ -181,6 +181,20 @@ impl Game<'_> {
         };
         horizon_client::mobs::render_model(arm, m, &pose, [r.u0, r.v0, r.u1, r.v1], light, 0, out);
     }
+    /// The local player's first-person arm skin: the atlas sprite `first_person_arm` textures the
+    /// arm with (the player's own skin, else the wide Steve default) and whether its model is
+    /// slim. None with no window or no player model.
+    pub(in crate::game) fn local_player_arm_skin(&self) -> Option<(&str, bool)> {
+        self.native_window().then_some(())?;
+        let model = self.player_model.as_ref()?;
+        let sprites = &self.gui.atlas.sprites;
+        let (sprite, _) = model
+            .skin
+            .as_deref()
+            .and_then(|skin| sprites.get_key_value(skin))
+            .or_else(|| sprites.get_key_value("entity/player/wide/steve"))?;
+        Some((sprite.as_str(), model.slim))
+    }
     /// FirstPersonHandsAndItemsRenderer: the right arm or the held items of
     /// both hands in view space, converted to camera-relative world space,
     /// and where the arm and each item start, with the `currentRenderedItemId`

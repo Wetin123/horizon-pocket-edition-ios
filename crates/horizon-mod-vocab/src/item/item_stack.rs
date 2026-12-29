@@ -331,6 +331,37 @@ impl ItemStack {
     pub fn components(&self) -> Option<&Components> {
         self.components.as_deref()
     }
+    /// The stack's own `minecraft:enchantments` entries, in id order: `(id, level)` with the
+    /// valid positive levels of the stack's component patch. Prototype defaults are not included.
+    pub fn enchantments(&self) -> Vec<(String, u32)> {
+        let Some(patch) = self.components() else {
+            return Vec::new();
+        };
+        let Some(Tag::Compound(root)) = patch.as_nbt().get(&JavaString::from("minecraft:enchantments")) else {
+            return Vec::new();
+        };
+        let Some(Tag::Compound(levels)) = root.get(&JavaString::from("levels")) else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, u32)> = levels
+            .iter()
+            .filter_map(|(id, value)| {
+                let level = match value {
+                    Tag::Byte(v) if *v > 0 => u32::try_from(*v).ok()?,
+                    Tag::Short(v) if *v > 0 => u32::try_from(*v).ok()?,
+                    Tag::Int(v) if *v > 0 => u32::try_from(*v).ok()?,
+                    _ => return None,
+                };
+                Some((id.to_string_lossy(), level))
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+    /// `Item.getUseAnimation` of `stack` as the game's item definitions give it.
+    pub fn use_animation(&self, host: &dyn crate::ClientHost) -> crate::UseAnimation {
+        host.item_use_animation(self)
+    }
     /// `ItemStack.applyComponents`: merge a patch without discarding other overrides.
     /// Incoming values replace removals and incoming removals replace values. If both
     /// are supplied for one component, removal wins (conflicting damage is refused).

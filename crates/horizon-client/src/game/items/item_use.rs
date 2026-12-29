@@ -47,7 +47,7 @@ pub(super) fn interact_vibrations(stack: &ItemStack, default: Option<bool>) -> b
 
 impl Game<'_> {
     /// Resolve an item's animation once for the caller's rendering decision.
-    pub(super) fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation {
+    pub(in crate::game) fn item_use_animation(&self, stack: &ItemStack) -> UseAnimation {
         self.item_use_state(stack).animation()
     }
 
