@@ -1,0 +1,222 @@
+//! AmbientSounds for Horizon PE: a port of AmbientSounds 6.4.1 (CreativeMD/AmbientSounds,
+//! LGPL-3.0-only) to Horizon's mod API. LGPL-3.0-only.
+//!
+//! The port follows the original mod's data (`assets/ambientsounds/basic/*.json`, generated into
+//! [`data`]) and its engine: a slow scan of the terrain, the air pocket, the biomes and the
+//! weather drives the mod's region conditions, and each region plays its ambient beds and
+//! individual sounds with the original volumes, fades, pitches, pause and length ranges.
+//!
+//! What differs from the Java mod is recorded in the port's README (no config GUI; the air
+//! pocket scan and the feature block groups are approximated; the entity condition is not read).
+
+mod data;
+
+use data::*;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use mod_api::{
+    ClientHost, ClientLevelLoadEvent, Heightmap, Hooks, Host, LevelRef, LightLayer,
+    MusicLayersEvent, Registrar, RegistrationContext, SettingSpec, SoundPlay, SoundRef,
+    SoundSource, SoundState,
+};
+
+const MOD_ID: &str = "ambientsounds";
+/// The largest air pocket scan: 12,000 blocks (the original scans up to 50,000 on its own thread).
+const SCAN_CAP: usize = 12_000;
+const FACE_CAP: usize = 4_000;
+
+static ENGINE: Mutex<Engine> = Mutex::new(Engine::new());
+static LOADED: AtomicBool = AtomicBool::new(false);
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static VOLUME: Mutex<f64> = Mutex::new(1.0);
+
+// ---------------------------------------------------------------------------
+// Data helpers
+// ---------------------------------------------------------------------------
+
+impl MinMax {
+    fn is(&self, v: f64) -> bool {
+        self.min.is_none_or(|m| v >= m) && self.max.is_none_or(|m| v <= m)
+    }
+    fn volume(&self, v: f64) -> f64 {
+        if !self.is(v) {
+            return 0.0;
+        }
+        let Some(fade) = self.fade else {
+            return 1.0;
+        };
+        if fade <= 0.0 {
+            return 1.0;
+        }
+        let mut vol = 1.0f64;
+        if let Some(min) = self.min {
+            vol = ((v - min).abs() / fade).clamp(0.0, 1.0);
+        }
+        if let Some(max) = self.max {
+            vol = vol.min(((v - max).abs() / fade).clamp(0.0, 1.0));
+        }
+        vol
+    }
+    fn volume_special(&self, min: f64, v: f64, max: f64) -> f64 {
+        if self.fade.is_none() {
+            return if self.is(v) { 1.0 } else { 0.0 };
+        }
+        let vol = self.volume(v);
+        if vol >= 1.0 {
+            return 1.0;
+        }
+        self.volume(min).max(self.volume(max))
+    }
+    fn random(&self) -> f64 {
+        match (self.min, self.max) {
+            (None, None) => 0.0,
+            (Some(a), None) => a,
+            (None, Some(b)) => rand01() * b,
+            (Some(a), Some(b)) => a + rand01() * (b - a),
+        }
+    }
+}
+
+impl Cond {
+    fn max_height(&self, v: f64) -> Option<f64> {
+        let _ = v;
+        None
+    }
+}
+
+fn curve(points: &[(f64, f64)], v: f64) -> f64 {
+    if points.is_empty() {
+        return 0.0;
+    }
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(points.len() + 2);
+    pts.push((last.0 - (last.0 - first.0).max(0.0) - 24.0, last.1));
+    pts.extend_from_slice(points);
+    pts.push((first.0 + 24.0, first.1));
+    // Find the segment around v, as the original interpolation does (points ascending).
+    for i in 0..pts.len().saturating_sub(1) {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[i + 1];
+        if v >= x0 && v <= x1 && x1 > x0 {
+            return y0 + (y1 - y0) * ((v - x0) / (x1 - x0));
+        }
+    }
+    // Wrapping or duplicate x: use the nearest point.
+    let mut best = points[0];
+    let mut best_d = f64::MAX;
+    for &(x, y) in &pts {
+        let d = (v - x).abs();
+        if d < best_d {
+            best_d = d;
+            best = (x, y);
+        }
+    }
+    let _ = best;
+    // nearest point's value
+    let mut value = points[0].1;
+    let mut bd = f64::MAX;
+    for &(x, y) in &pts {
+        let d = (v - x).abs();
+        if d < bd {
+            bd = d;
+            value = y;
+        }
+    }
+    value
+}
+
+fn time_value(ts: TimeSpec, env: &Env) -> f64 {
+    match ts {
+        TimeSpec::Day => curve(&[(6.0, 0.0), (7.0, 1.0), (17.0, 1.0), (18.0, 0.0)], env.hour),
+        TimeSpec::Night => curve(
+            &[
+                (0.0, 1.0),
+                (4.0, 1.0),
+                (5.0, 0.0),
+                (19.0, 0.0),
+                (19.0001, 1.0),
+                (24.0, 1.0),
+            ],
+            env.hour,
+        ),
+        TimeSpec::Sunrise => curve(&[(5.0, 0.0), (6.0, 1.0), (6.0001, 0.0)], env.hour),
+        TimeSpec::Sunset => curve(&[(18.0, 0.0), (19.0, 1.0), (19.0001, 0.0)], env.hour),
+        TimeSpec::Noon => curve(
+            &[(10.5, 0.0), (11.0, 1.0), (13.0, 1.0), (13.5, 0.0)],
+            env.hour,
+        ),
+        TimeSpec::Midnight => curve(
+            &[
+                (0.0, 1.0),
+                (1.0, 1.0),
+                (1.5, 0.0),
+                (22.5, 0.0),
+                (22.5001, 1.0),
+                (24.0, 1.0),
+            ],
+            env.hour,
+        ),
+        TimeSpec::None => 0.0,
+        TimeSpec::Curve(points) => curve(points, env.hour),
+        TimeSpec::Angle(points) => curve(points, env.hour * 15.0),
+    }
+}
+
+fn wildcard(text: &str, pattern: &str) -> bool {
+    if !pattern.contains('*') {
+        return text.contains(pattern);
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let mut rest = text;
+    for (i, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        match rest.find(part) {
+            Some(at) if i == 0 || at >= 0 => rest = &rest[at + part.len()..],
+            _ => return false,
+        }
+    }
+    if let Some(last) = parts.last() {
+        if !last.is_empty() && !pattern.ends_with('*') && !text.ends_with(last) {
+            return false;
+        }
+    }
+    true
+}
+
+fn dimension_matches(dim: &Dimension, name: &str) -> bool {
+    let lower = name.to_lowercase();
+    for bad in dim.bad_names {
+        if wildcard(&lower, &bad.to_lowercase()) {
+            return false;
+        }
+    }
+    if dim.names.is_empty() {
+        return true;
+    }
+    dim.names.iter().any(|n| wildcard(&lower, &n.to_lowercase()))
+}
+
+fn biome_matches(biome: &str, pattern: &str, host: &dyn ClientHost, level: LevelRef) -> bool {
+    if let Some(tag) = pattern.strip_prefix('#') {
+        let full = if tag.contains(':') {
+            tag.to_owned()
+        } else {
+            format!("minecraft:{tag}")
+        };
+        level.biome_in_tag(host, biome, &full).unwrap_or(false)
+    } else if pattern.contains(':') {
+        wildcard(biome, pattern)
+    } else {
+        // The original wraps the pattern, so `forest` matches `minecraft:forest` too; keep the
+        // namespace out when a bare pattern has no colon.
+        let short = biome.split_once(':').map(|(_, b)| b).unwrap_or(biome);
+        wildcard(short, pattern) || wildcard(biome, pattern)
+    }
+}
+

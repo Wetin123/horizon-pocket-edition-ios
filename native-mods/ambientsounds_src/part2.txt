@@ -1,0 +1,812 @@
+// ---------------------------------------------------------------------------
+// Selection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Default)]
+struct Props {
+    transition: Option<i32>,
+    pitch: Option<f64>,
+    fade_volume: Option<f64>,
+    fade_in_volume: Option<f64>,
+    fade_out_volume: Option<f64>,
+    fade_pitch: Option<f64>,
+    fade_in_pitch: Option<f64>,
+    fade_out_pitch: Option<f64>,
+    mute: Option<f64>,
+    mute_priority: Option<f64>,
+    pause: Option<MinMax>,
+    length: Option<MinMax>,
+    underwater_pitch: Option<Climb>,
+}
+
+fn props_of(c: &Cond) -> Props {
+    Props {
+        transition: c.transition,
+        pitch: c.pitch,
+        fade_volume: c.fade_volume,
+        fade_in_volume: c.fade_in_volume,
+        fade_out_volume: c.fade_out_volume,
+        fade_pitch: c.fade_pitch,
+        fade_in_pitch: c.fade_in_pitch,
+        fade_out_pitch: c.fade_out_pitch,
+        mute: c.mute,
+        mute_priority: c.mute_priority,
+        pause: c.pause,
+        length: c.length,
+        underwater_pitch: c.underwater_pitch,
+    }
+}
+
+fn overlay(base: Props, over: Props) -> Props {
+    Props {
+        transition: over.transition.or(base.transition),
+        pitch: over.pitch.or(base.pitch),
+        fade_volume: over.fade_volume.or(base.fade_volume),
+        fade_in_volume: over.fade_in_volume.or(base.fade_in_volume),
+        fade_out_volume: over.fade_out_volume.or(base.fade_out_volume),
+        fade_pitch: over.fade_pitch.or(base.fade_pitch),
+        fade_in_pitch: over.fade_in_pitch.or(base.fade_in_pitch),
+        fade_out_pitch: over.fade_out_pitch.or(base.fade_out_pitch),
+        mute: over.mute.or(base.mute),
+        mute_priority: over.mute_priority.or(base.mute_priority),
+        pause: over.pause.or(base.pause),
+        length: over.length.or(base.length),
+        underwater_pitch: over.underwater_pitch.or(base.underwater_pitch),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Pick {
+    cv: f64,
+    sv: f64,
+    props: Props,
+}
+
+impl Pick {
+    fn volume(&self) -> f64 {
+        self.cv * self.sv
+    }
+    fn mul_volume(&mut self, other: &Pick) {
+        self.cv *= other.cv;
+        self.sv *= other.sv;
+    }
+}
+
+#[derive(Clone)]
+struct Env {
+    dimension: usize,
+    silent: bool,
+    muted: bool,
+    night: bool,
+    hour: f64,
+    raining: bool,
+    snowing: bool,
+    thundering: bool,
+    rain_surface_volume: f64,
+    /// biome id, condition volume, setting volume
+    biome_areas: Vec<(String, f64, f64)>,
+    /// biome type, condition volume, setting volume
+    biome_type_volumes: Vec<(&'static str, f64, f64)>,
+    abs_height: f64,
+    rel_height: f64,
+    rel_min_height: f64,
+    rel_max_height: f64,
+    underwater: f64,
+    temperature: f64,
+    avg_light: f64,
+    avg_block_light: f64,
+    avg_sky_light: f64,
+    air: f64,
+    sky: f64,
+    features: Vec<(&'static str, f64)>,
+}
+
+impl Env {
+    const fn new() -> Self {
+        Self {
+            dimension: usize::MAX,
+            silent: true,
+            muted: false,
+            night: false,
+            hour: 12.0,
+            raining: false,
+            snowing: false,
+            thundering: false,
+            rain_surface_volume: 0.0,
+            biome_areas: Vec::new(),
+            biome_type_volumes: Vec::new(),
+            abs_height: 64.0,
+            rel_height: 4.0,
+            rel_min_height: 4.0,
+            rel_max_height: 4.0,
+            underwater: 0.0,
+            temperature: 0.8,
+            avg_light: 15.0,
+            avg_block_light: 0.0,
+            avg_sky_light: 15.0,
+            air: 1.0,
+            sky: 1.0,
+            features: Vec::new(),
+        }
+    }
+    fn is_rain_audible_at_surface(&self) -> bool {
+        self.rain_surface_volume > 0.0
+    }
+    fn feature(&self, names: &[&str]) -> f64 {
+        let mut volume = 0.0f64;
+        for name in names {
+            if let Some((_, v)) = self.features.iter().find(|(n, _)| n == name) {
+                volume = volume.max(*v);
+            }
+        }
+        volume
+    }
+    fn biome_type(&self, name: &str) -> (f64, f64) {
+        if let Some((_, cv, sv)) = self.biome_type_volumes.iter().find(|(n, _, _)| *n == name) {
+            (*cv, *sv)
+        } else {
+            (1.0, 1.0)
+        }
+    }
+}
+
+struct Ctx<'a> {
+    host: &'a dyn ClientHost,
+    level: LevelRef,
+    env: &'a Env,
+    active: &'a [(String, bool)],
+    dim: usize,
+}
+
+impl<'a> Ctx<'a> {
+    fn region_active(&self, name: &str) -> bool {
+        self.active
+            .iter()
+            .find(|(n, _)| n == name)
+            .is_some_and(|(_, on)| *on)
+    }
+}
+
+fn current_dimension(dim: usize) -> Option<&'static Dimension> {
+    if dim == usize::MAX {
+        None
+    } else {
+        DIMENSIONS.get(dim)
+    }
+}
+
+fn find_region(dim: usize, name: &str) -> Option<&'static Region> {
+    if let Some(d) = current_dimension(dim) {
+        if let Some(r) = d.regions.iter().find(|r| r.name == name) {
+            return Some(r);
+        }
+    }
+    REGIONS.iter().find(|r| r.name == name)
+}
+
+fn eval_region(region: &'static Region, ctx: &Ctx, depth: u8) -> Option<Pick> {
+    if let Some(d) = region.dimension {
+        let name = current_dimension(ctx.dim).map(|d| d.name);
+        if name != Some(d) {
+            return None;
+        }
+    }
+    if region.cond.volume <= 0.0 {
+        return None;
+    }
+    cond_value(&region.cond, ctx, depth)
+}
+
+fn cond_value(c: &Cond, ctx: &Ctx, depth: u8) -> Option<Pick> {
+    let env = ctx.env;
+    if env.muted {
+        return None;
+    }
+    if let Some(always) = c.always {
+        return if always {
+            Some(Pick {
+                cv: 1.0,
+                sv: c.volume,
+                props: props_of(c),
+            })
+        } else {
+            None
+        };
+    }
+    if c.volume <= 0.0 {
+        return None;
+    }
+    if if env.night { c.night <= 0.0 } else { c.day <= 0.0 } {
+        return None;
+    }
+    if let Some(raining) = c.raining {
+        if raining != env.raining {
+            return None;
+        }
+    }
+    if let Some(overall) = c.overall_raining {
+        if overall != env.is_rain_audible_at_surface() {
+            return None;
+        }
+    }
+    if let Some(snowing) = c.snowing {
+        if snowing != env.snowing {
+            return None;
+        }
+    }
+    if let Some(storming) = c.storming {
+        if storming != env.thundering {
+            return None;
+        }
+    }
+    if !c.bad_features.is_empty() && env.feature(c.bad_features) > 0.0 {
+        return None;
+    }
+    let mut sel = Pick {
+        cv: 1.0,
+        sv: c.volume,
+        props: props_of(c),
+    };
+    let day_night = if env.night { c.night } else { c.day };
+    sel.cv *= day_night;
+    if let Some(time) = c.time {
+        let v = time_value(time, env);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    for name in c.bad_regions {
+        if ctx.region_active(name) {
+            return None;
+        }
+    }
+    if !c.regions.is_empty() && depth < 6 {
+        let mut highest: Option<Pick> = None;
+        for name in c.regions {
+            if let Some(region) = find_region(ctx.dim, name) {
+                if let Some(sub) = eval_region(region, ctx, depth + 1) {
+                    if highest.is_none_or(|h| sub.volume() > h.volume()) {
+                        highest = Some(sub);
+                    }
+                    if highest.is_some_and(|h| h.volume() >= 1.0) {
+                        break;
+                    }
+                }
+            }
+        }
+        match highest {
+            Some(h) => sel.mul_volume(&h),
+            None => return None,
+        }
+    }
+    if !c.biomes.is_empty() || !c.bad_biomes.is_empty() {
+        let mut highest: Option<(f64, f64)> = None;
+        for (id, cv, sv) in &env.biome_areas {
+            if !c.biomes.is_empty()
+                && !c.biomes.iter().any(|p| biome_matches(id, p, ctx.host, ctx.level))
+            {
+                continue;
+            }
+            if !c.bad_biomes.is_empty()
+                && c.bad_biomes.iter().any(|p| biome_matches(id, p, ctx.host, ctx.level))
+            {
+                return None;
+            }
+            if !c.biomes.is_empty() {
+                let bt = env.biome_type(c.biome_type.unwrap_or(ENGINE_CFG.default_biome_type));
+                let vol = cv * bt.0 * sv * bt.1;
+                let cand = (cv * bt.0, sv * bt.1);
+                if highest.is_none_or(|h| h.0 * h.1 < vol) {
+                    highest = Some(cand);
+                }
+                if highest.is_some_and(|h| h.0 * h.1 >= 1.0) {
+                    break;
+                }
+            }
+        }
+        if highest.is_none() && !c.biomes.is_empty() {
+            return None;
+        }
+        if let Some((cv, sv)) = highest {
+            sel.cv *= cv;
+            sel.sv *= sv;
+        }
+    }
+    if let Some(overall) = c.overall_raining {
+        if overall {
+            sel.cv *= env.rain_surface_volume;
+        }
+    }
+    if let Some(mm) = c.underwater {
+        let v = mm.volume(env.underwater);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.relative_height {
+        let v = mm.volume_special(env.rel_min_height, env.rel_height, env.rel_max_height);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.min_height_relative {
+        let v = mm.volume(env.rel_min_height);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.max_height_relative {
+        let v = mm.volume(env.rel_max_height);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.absolute_height {
+        let v = mm.volume(env.abs_height);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.light {
+        let v = mm.volume(env.avg_light);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.block_light {
+        let v = mm.volume(env.avg_block_light);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.sky_light {
+        let v = mm.volume(env.avg_sky_light);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.air {
+        let v = mm.volume(env.air);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.sky {
+        let v = mm.volume(env.sky);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if !c.features.is_empty() {
+        let v = env.feature(c.features);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    if let Some(mm) = c.temperature {
+        let v = mm.volume(env.temperature);
+        if v <= 0.0 {
+            return None;
+        }
+        sel.cv *= v;
+    }
+    // The original's entity condition (only the warden region uses it) is not read here.
+    if c.has_entity {
+        return None;
+    }
+    if !c.variants.is_empty() {
+        let mut best: Option<Pick> = None;
+        for variant in c.variants {
+            if let Some(sub) = cond_value(variant, ctx, depth) {
+                if best.is_none_or(|b| b.volume() < sub.volume()) {
+                    best = Some(sub);
+                }
+            }
+        }
+        let Some(sub) = best else {
+            return None;
+        };
+        let mut combined = Pick {
+            cv: sel.cv * sub.cv,
+            sv: sel.sv * sub.sv,
+            props: overlay(sel.props, sub.props),
+        };
+        combined.props = overlay(combined.props, Props::default());
+        // Multiply the base and the variant, keeping the variant's properties.
+        sel = Pick {
+            cv: combined.cv,
+            sv: combined.sv,
+            props: combined.props,
+        };
+    }
+    Some(sel)
+}
+
+// ---------------------------------------------------------------------------
+// Random numbers (a small xorshift, seeded from the clock and position)
+// ---------------------------------------------------------------------------
+
+static RANDOM_STATE: Mutex<u64> = Mutex::new(0);
+
+fn rand01() -> f64 {
+    let mut state = RANDOM_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if *state == 0 {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E3779B97F4A7C15);
+        *state = t ^ 0xD1B54A32D192ED03;
+    }
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    ((x >> 11) as f64) / ((1u64 << 53) as f64)
+}
+
+// ---------------------------------------------------------------------------
+// World reads
+// ---------------------------------------------------------------------------
+
+fn is_air_id(id: &str) -> bool {
+    matches!(id, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+}
+
+fn hear_through_id(id: &str) -> bool {
+    if is_air_id(id) {
+        return true;
+    }
+    let name = id.split_once(':').map(|(_, n)| n).unwrap_or(id);
+    const PASS: &[&str] = &[
+        "water", "lava", "grass", "fern", "flower", "leaves", "vine", "torch", "carpet", "snow",
+        "moss", "bush", "wheat", "sapling", "sign", "button", "seagrass", "kelp", "coral",
+        "bamboo", "sugar_cane", "dripleaf", "lily", "dead_bush", "mushroom", "roots", "sprouts",
+        "petal", "crop", "berry", "clover", "azalea", "hanging", "tulip", "daisy", "poppy",
+        "orchid", "lilac", "rose", "peony", "sunflower", "vine", "cobweb", "rail", "redstone",
+        "tripwire", "pressure_plate", "banner", "head", "skull", "candle", "chain", "lantern",
+        "scaffolding", "sweet_berry", "glow_lichen", "layer", "carpet", "door", "fence_gate",
+        "trapdoor", "pane", "slab", "stairs", "fence", "wall",
+    ];
+    PASS.iter().any(|p| name.contains(p))
+}
+
+fn scan_terrain(host: &dyn ClientHost, at: [i32; 3]) -> Option<(f64, f64, f64)> {
+    let d = ENGINE_CFG.average_height_scan_distance;
+    let n = ENGINE_CFG.average_height_scan_count;
+    let mut cols = Vec::new();
+    for dx in -n..=n {
+        for dz in -n..=n {
+            cols.push((at[0] + dx * d, at[2] + dz * d));
+        }
+    }
+    let heights = host.client_surface_heights(&cols, Heightmap::MotionBlocking).ok()?;
+    let mut sum = 0.0;
+    let mut count = 0.0;
+    let mut min = f64::MAX;
+    let mut max = f64::MIN;
+    for top in heights.into_iter().flatten() {
+        let y = (top - 1) as f64;
+        sum += y;
+        count += 1.0;
+        min = min.min(y);
+        max = max.max(y);
+    }
+    if count == 0.0 {
+        return None;
+    }
+    Some((sum / count, min, max))
+}
+
+struct Distribution {
+    /// block id, (weight, key of one state with that id)
+    states: HashMap<String, (f64, Option<mod_api::BlockKey>)>,
+    total: f64,
+}
+
+fn air_weight(distance: i32) -> f64 {
+    let mut i = 0usize;
+    for &(count, weight) in ENGINE_CFG.air_pocket_groups {
+        let count = count.max(0) as usize;
+        if distance as usize >= i && (distance as usize) < i + count {
+            return weight;
+        }
+        i += count;
+    }
+    let _ = &mut i;
+    0.0
+}
+
+fn air_pocket_volume(r: i32) -> f64 {
+    let r = r.max(1) as f64;
+    let mut res = 0.0;
+    let mut k = r;
+    let mut first = true;
+    while k > 0.0 {
+        let f = if first { 1.0 } else { 8.0 };
+        first = false;
+        res += f * k * (k + 1.0) * 0.5;
+        k -= 1.0;
+    }
+    res
+}
+
+fn scan_air_pocket(host: &dyn ClientHost, level: LevelRef, origin: [i32; 3]) -> Distribution {
+    let mut states: HashMap<String, (f64, Option<mod_api::BlockKey>)> = HashMap::new();
+    let mut total = 0.0;
+    let mut visited: HashSet<[i32; 3]> = HashSet::new();
+    let mut queue: VecDeque<([i32; 3], i32)> = VecDeque::new();
+    let mut sky_tested: HashSet<(i32, i32)> = HashSet::new();
+    let mut sky_counter = 0.0;
+    let mut air = 0.0;
+    let cap = ENGINE_CFG.air_pocket_count.min(SCAN_CAP);
+    let mut steps = 0usize;
+    let mut faces = 0usize;
+    let mut light_sum = 0.0;
+    let mut block_sum = 0.0;
+    let mut sky_sum = 0.0;
+    queue.push_back((origin, 0));
+    visited.insert(origin);
+    while let Some((pos, dist)) = queue.pop_front() {
+        if steps >= cap {
+            break;
+        }
+        steps += 1;
+        if !level.is_loaded(host, pos) {
+            continue;
+        }
+        let Some(block) = level.block(host, pos) else {
+            continue;
+        };
+        let id = block.id(host);
+        let solid = !hear_through_id(&id);
+        let column = (pos[0], pos[2]);
+        if sky_tested.insert(column) {
+            let open = level
+                .brightness(host, LightLayer::Sky, [pos[0], pos[1] + 1, pos[2]])
+                .is_some_and(|b| b >= 15);
+            if open {
+                if dist < ENGINE_CFG.sky_distance {
+                    sky_counter += (ENGINE_CFG.sky_distance - dist) as f64;
+                }
+                if dist < ENGINE_CFG.air_sky_distance {
+                    air += (1.0 - dist as f64 / ENGINE_CFG.air_sky_distance as f64)
+                        * ENGINE_CFG.air_sky_weight;
+                }
+            }
+        }
+        if !solid {
+            if dist < ENGINE_CFG.air_distance {
+                air += 1.0;
+            }
+            let factor = air_weight(dist);
+            if factor > 0.0 {
+                total += factor;
+                let entry = states.entry(id).or_insert((0.0, Some(block)));
+                entry.0 += factor;
+            }
+            let next = dist + 1;
+            for d in 0..6 {
+                let np = match d {
+                    0 => [pos[0] + 1, pos[1], pos[2]],
+                    1 => [pos[0] - 1, pos[1], pos[2]],
+                    2 => [pos[0], pos[1] + 1, pos[2]],
+                    3 => [pos[0], pos[1] - 1, pos[2]],
+                    4 => [pos[0], pos[1], pos[2] + 1],
+                    _ => [pos[0], pos[1], pos[2] - 1],
+                };
+                if visited.insert(np) {
+                    queue.push_back((np, next));
+                }
+            }
+        } else {
+            let factor = air_weight(dist);
+            if factor > 0.0 {
+                total += factor;
+                let entry = states.entry(id).or_insert((0.0, Some(block)));
+                entry.0 += factor;
+            }
+            if faces < FACE_CAP {
+                for d in 0..6 {
+                    let np = match d {
+                        0 => [pos[0] + 1, pos[1], pos[2]],
+                        1 => [pos[0] - 1, pos[1], pos[2]],
+                        2 => [pos[0], pos[1] + 1, pos[2]],
+                        3 => [pos[0], pos[1] - 1, pos[2]],
+                        4 => [pos[0], pos[1], pos[2] + 1],
+                        _ => [pos[0], pos[1], pos[2] - 1],
+                    };
+                    let b = level.brightness(host, LightLayer::Block, np).unwrap_or(0) as f64;
+                    let s = level.brightness(host, LightLayer::Sky, np).unwrap_or(0) as f64;
+                    light_sum += b.max(s);
+                    block_sum += b;
+                    sky_sum += s;
+                    faces += 1;
+                }
+            }
+        }
+    }
+    let max_air = air_pocket_volume(ENGINE_CFG.air_distance);
+    let raw_air = air / max_air;
+    let air_norm = if raw_air < ENGINE_CFG.air_min {
+        0.0
+    } else if raw_air > ENGINE_CFG.air_max {
+        1.0
+    } else {
+        (raw_air - ENGINE_CFG.air_min) / (ENGINE_CFG.air_max - ENGINE_CFG.air_min)
+    };
+    let sky_norm = if sky_counter < ENGINE_CFG.sky_min_count {
+        0.0
+    } else if sky_counter > ENGINE_CFG.sky_max_count {
+        1.0
+    } else {
+        (sky_counter - ENGINE_CFG.sky_min_count)
+            / (ENGINE_CFG.sky_max_count - ENGINE_CFG.sky_min_count)
+    };
+    let _ = air_norm;
+    let _ = sky_norm;
+    Distribution {
+        states,
+        total: total.max(1e-9),
+    }
+    .with_air(air_norm, sky_norm, faces, light_sum, block_sum, sky_sum)
+}
+
+impl Distribution {
+    fn with_air(
+        mut self,
+        _air: f64,
+        _sky: f64,
+        faces: usize,
+        light: f64,
+        block: f64,
+        sky: f64,
+    ) -> Self {
+        let f = faces.max(1) as f64;
+        self.states.insert(
+            "\u{0}stats".to_owned(),
+            (
+                if faces == 0 { 15.0 } else { light / f },
+                None,
+            ),
+        );
+        self.states.insert(
+            "\u{0}blocklight".to_owned(),
+            (if faces == 0 { 15.0 } else { block / f }, None),
+        );
+        self.states.insert(
+            "\u{0}skylight".to_owned(),
+            (if faces == 0 { 15.0 } else { sky / f }, None),
+        );
+        self.states.insert("\u{0}air".to_owned(), (_air, None));
+        self.states.insert("\u{0}sky".to_owned(), (_sky, None));
+        self
+    }
+}
+
+fn stat(dist: &Distribution, name: &str) -> f64 {
+    dist.states
+        .get(&format!("\u{0}{name}"))
+        .map(|(v, _)| *v)
+        .unwrap_or(0.0)
+}
+
+fn group_matches(name: &str, id: &str, key: Option<mod_api::BlockKey>, host: &dyn ClientHost, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Some(group) = BLOCK_GROUPS.iter().find(|g| g.name == name) else {
+        return false;
+    };
+    for entry in group.entries {
+        match entry {
+            BlockEntry::Exact(e) => {
+                if id == *e {
+                    return true;
+                }
+            }
+            BlockEntry::Tag(tag) => {
+                if let Some(k) = key {
+                    if host.block_in_tag(k, tag).unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+            BlockEntry::Group(g) => {
+                if group_matches(g, id, key, host, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn distribution_of(dist: &Distribution, groups: &[&str], host: &dyn ClientHost) -> (f64, f64) {
+    let mut count = 0.0;
+    for (id, (weight, key)) in &dist.states {
+        if id.starts_with('\u{0}') {
+            continue;
+        }
+        if groups
+            .iter()
+            .any(|g| group_matches(g, id, *key, host, 0))
+        {
+            count += weight;
+        }
+    }
+    (count, count / dist.total)
+}
+
+fn sel_volume(sel: &data::Sel, dist: &Distribution, host: &dyn ClientHost) -> f64 {
+    let mut volume = 1.0;
+    if sel.low_weight.is_some()
+        || sel.high_weight.is_some()
+        || sel.low_count.is_some()
+        || sel.high_count.is_some()
+    {
+        let (count, percentage) = distribution_of(dist, sel.groups, host);
+        if let Some(low) = sel.low_weight {
+            if low > percentage {
+                return 0.0;
+            }
+        }
+        if let Some(high) = sel.high_weight {
+            if high >= percentage {
+                let low = sel.low_weight.unwrap_or(0.0);
+                volume *= (percentage - low) / (high - low);
+            }
+        }
+        if let Some(low) = sel.low_count {
+            if low > count {
+                return 0.0;
+            }
+        }
+        if let Some(high) = sel.high_count {
+            if high >= count {
+                let low = sel.low_count.unwrap_or(0.0);
+                volume *= (count - low) / (high - low);
+            }
+        }
+    }
+    for and in sel.and {
+        volume *= sel_volume(and, dist, host);
+    }
+    if !sel.or.is_empty() {
+        let mut or_volume = 0.0f64;
+        for or in sel.or {
+            or_volume = or_volume.max(sel_volume(or, dist, host));
+        }
+        volume *= or_volume;
+    }
+    for not in sel.not {
+        if sel_volume(not, dist, host) > 0.0 {
+            return 0.0;
+        }
+    }
+    volume
+}
+
+fn feature_volumes(dist: &Distribution, host: &dyn ClientHost) -> Vec<(&'static str, f64)> {
+    let mut out = Vec::new();
+    for feature in FEATURES {
+        let v = sel_volume(&feature.sel, dist, host);
+        if v > 0.0 {
+            out.push((feature.name, v.clamp(0.0, 1.0)));
+        }
+    }
+    out
+}
+
